@@ -23,6 +23,9 @@ Write-Host "Booting VenOS UEFI in QEMU (Firmware: OVMF, Display: $Display)..." -
 $qemuArgs = @(
     "-drive", "if=pflash,format=raw,unit=0,readonly=on,file=$ovmfCode",
     "-drive", "format=raw,file=$Image",
+    "-device", "e1000,netdev=net0",
+    "-netdev", "user,id=net0",
+    "-m", "512M",
     "-serial", "stdio"
 )
 

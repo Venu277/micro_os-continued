@@ -122,6 +122,10 @@ impl E1000Driver {
         (self.packets_rx, self.bytes_rx, self.packets_tx, self.bytes_tx)
     }
 
+    pub fn is_active(&self) -> bool {
+        self.mmio_base != 0
+    }
+
     unsafe fn read_reg(&self, offset: usize) -> u32 {
         core::ptr::read_volatile((self.mmio_base + offset as u64) as *const u32)
     }

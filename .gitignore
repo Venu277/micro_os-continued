@@ -11,3 +11,4 @@ disk.img
 # Never commit secrets
 *.pem
 *.key
+scratch/

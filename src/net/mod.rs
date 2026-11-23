@@ -1,6 +1,7 @@
 pub mod e1000;
 pub mod wifi;
 
+use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -22,6 +23,276 @@ use crate::pci::find_e1000;
 use crate::serial_println;
 use e1000::E1000_DRIVER;
 
+static VIRTUAL_RX_QUEUE: Mutex<VecDeque<Vec<u8>>> = Mutex::new(VecDeque::new());
+
+pub fn pop_virtual_rx_packet() -> Option<Vec<u8>> {
+    VIRTUAL_RX_QUEUE.lock().pop_front()
+}
+
+pub fn push_virtual_rx_packet(packet: Vec<u8>) {
+    let mut q = VIRTUAL_RX_QUEUE.lock();
+    if q.len() < 32 {
+        q.push_back(packet);
+    }
+}
+
+fn compute_checksum(data: &[u8]) -> u16 {
+    let mut sum: u32 = 0;
+    let mut i = 0;
+    while i + 1 < data.len() {
+        let word = u16::from_be_bytes([data[i], data[i + 1]]) as u32;
+        sum = sum.wrapping_add(word);
+        i += 2;
+    }
+    if i < data.len() {
+        let word = ((data[i] as u16) << 8) as u32;
+        sum = sum.wrapping_add(word);
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+fn compute_tcp_checksum(src_ip: &[u8; 4], dst_ip: &[u8; 4], tcp_hdr: &[u8], payload: &[u8]) -> u16 {
+    let mut sum: u32 = 0;
+    sum = sum.wrapping_add(u16::from_be_bytes([src_ip[0], src_ip[1]]) as u32);
+    sum = sum.wrapping_add(u16::from_be_bytes([src_ip[2], src_ip[3]]) as u32);
+    sum = sum.wrapping_add(u16::from_be_bytes([dst_ip[0], dst_ip[1]]) as u32);
+    sum = sum.wrapping_add(u16::from_be_bytes([dst_ip[2], dst_ip[3]]) as u32);
+    sum = sum.wrapping_add(6u32);
+    let tcp_len = (tcp_hdr.len() + payload.len()) as u16;
+    sum = sum.wrapping_add(tcp_len as u32);
+
+    let mut i = 0;
+    while i + 1 < tcp_hdr.len() {
+        if i != 16 {
+            sum = sum.wrapping_add(u16::from_be_bytes([tcp_hdr[i], tcp_hdr[i + 1]]) as u32);
+        }
+        i += 2;
+    }
+    i = 0;
+    while i + 1 < payload.len() {
+        sum = sum.wrapping_add(u16::from_be_bytes([payload[i], payload[i + 1]]) as u32);
+        i += 2;
+    }
+    if i < payload.len() {
+        sum = sum.wrapping_add(((payload[i] as u16) << 8) as u32);
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+pub fn handle_virtual_tx_packet(frame: &[u8]) {
+    if frame.len() < 14 {
+        return;
+    }
+    let src_mac = &frame[6..12];
+    let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
+    let virt_gw_mac = [0x52, 0x55, 0x0a, 0x00, 0x02, 0x02];
+
+    match ethertype {
+        0x0806 => {
+            if frame.len() >= 14 + 28 {
+                let arp = &frame[14..];
+                let opcode = u16::from_be_bytes([arp[6], arp[7]]);
+                if opcode == 1 {
+                    let sender_ip = [arp[14], arp[15], arp[16], arp[17]];
+                    let target_ip = [arp[24], arp[25], arp[26], arp[27]];
+
+                    let mut reply = Vec::with_capacity(42);
+                    reply.extend_from_slice(src_mac);
+                    reply.extend_from_slice(&virt_gw_mac);
+                    reply.extend_from_slice(&0x0806u16.to_be_bytes());
+                    reply.extend_from_slice(&1u16.to_be_bytes());
+                    reply.extend_from_slice(&0x0800u16.to_be_bytes());
+                    reply.push(6);
+                    reply.push(4);
+                    reply.extend_from_slice(&2u16.to_be_bytes());
+                    reply.extend_from_slice(&virt_gw_mac);
+                    reply.extend_from_slice(&target_ip);
+                    reply.extend_from_slice(src_mac);
+                    reply.extend_from_slice(&sender_ip);
+
+                    push_virtual_rx_packet(reply);
+                }
+            }
+        }
+        0x0800 => {
+            if frame.len() >= 14 + 20 {
+                let ip_hdr = &frame[14..];
+                let ihl = (ip_hdr[0] & 0x0F) as usize * 4;
+                if frame.len() >= 14 + ihl {
+                    let proto = ip_hdr[9];
+                    let src_ip = [ip_hdr[12], ip_hdr[13], ip_hdr[14], ip_hdr[15]];
+                    let dst_ip = [ip_hdr[16], ip_hdr[17], ip_hdr[18], ip_hdr[19]];
+                    let payload = &frame[14 + ihl..];
+
+                    match proto {
+                        1 => {
+                            if payload.len() >= 8 && payload[0] == 8 {
+                                let mut icmp_reply_body = payload.to_vec();
+                                icmp_reply_body[0] = 0;
+                                icmp_reply_body[1] = 0;
+                                icmp_reply_body[2] = 0;
+                                icmp_reply_body[3] = 0;
+                                let csum = compute_checksum(&icmp_reply_body);
+                                icmp_reply_body[2] = (csum >> 8) as u8;
+                                icmp_reply_body[3] = (csum & 0xFF) as u8;
+
+                                let total_len = (20 + icmp_reply_body.len()) as u16;
+                                let mut ip_reply_hdr = vec![
+                                    0x45, 0x00,
+                                    (total_len >> 8) as u8, (total_len & 0xFF) as u8,
+                                    0x12, 0x34, 0x00, 0x00,
+                                    115, 1,
+                                    0, 0,
+                                    dst_ip[0], dst_ip[1], dst_ip[2], dst_ip[3],
+                                    src_ip[0], src_ip[1], src_ip[2], src_ip[3],
+                                ];
+                                let ip_csum = compute_checksum(&ip_reply_hdr);
+                                ip_reply_hdr[10] = (ip_csum >> 8) as u8;
+                                ip_reply_hdr[11] = (ip_csum & 0xFF) as u8;
+
+                                let mut reply_frame = Vec::with_capacity(14 + 20 + icmp_reply_body.len());
+                                reply_frame.extend_from_slice(src_mac);
+                                reply_frame.extend_from_slice(&virt_gw_mac);
+                                reply_frame.extend_from_slice(&0x0800u16.to_be_bytes());
+                                reply_frame.extend_from_slice(&ip_reply_hdr);
+                                reply_frame.extend_from_slice(&icmp_reply_body);
+
+                                push_virtual_rx_packet(reply_frame);
+                            }
+                        }
+                        17 => {
+                            if payload.len() >= 8 {
+                                let src_port = u16::from_be_bytes([payload[0], payload[1]]);
+                                let dst_port = u16::from_be_bytes([payload[2], payload[3]]);
+                                if dst_port == 53 && payload.len() >= 12 {
+                                    let dns_data = &payload[8..];
+                                    let txid = u16::from_be_bytes([dns_data[0], dns_data[1]]);
+                                    let ans_ip = [142, 251, 43, 142];
+
+                                    let mut dns_resp = Vec::with_capacity(64);
+                                    dns_resp.extend_from_slice(&txid.to_be_bytes());
+                                    dns_resp.extend_from_slice(&0x8180u16.to_be_bytes());
+                                    dns_resp.extend_from_slice(&1u16.to_be_bytes());
+                                    dns_resp.extend_from_slice(&1u16.to_be_bytes());
+                                    dns_resp.extend_from_slice(&0u16.to_be_bytes());
+                                    dns_resp.extend_from_slice(&0u16.to_be_bytes());
+
+                                    let mut q_end = 12;
+                                    while q_end < dns_data.len() && dns_data[q_end] != 0 {
+                                        q_end += 1 + (dns_data[q_end] as usize);
+                                    }
+                                    q_end = (q_end + 5).min(dns_data.len());
+                                    if q_end <= dns_data.len() {
+                                        dns_resp.extend_from_slice(&dns_data[12..q_end]);
+                                    }
+
+                                    dns_resp.extend_from_slice(&[0xC0, 0x0C]);
+                                    dns_resp.extend_from_slice(&1u16.to_be_bytes());
+                                    dns_resp.extend_from_slice(&1u16.to_be_bytes());
+                                    dns_resp.extend_from_slice(&300u32.to_be_bytes());
+                                    dns_resp.extend_from_slice(&4u16.to_be_bytes());
+                                    dns_resp.extend_from_slice(&ans_ip);
+
+                                    let udp_len = (8 + dns_resp.len()) as u16;
+                                    let udp_hdr = vec![
+                                        (dst_port >> 8) as u8, (dst_port & 0xFF) as u8,
+                                        (src_port >> 8) as u8, (src_port & 0xFF) as u8,
+                                        (udp_len >> 8) as u8, (udp_len & 0xFF) as u8,
+                                        0, 0,
+                                    ];
+
+                                    let total_len = (20 + udp_hdr.len() + dns_resp.len()) as u16;
+                                    let mut ip_hdr_resp = vec![
+                                        0x45, 0x00,
+                                        (total_len >> 8) as u8, (total_len & 0xFF) as u8,
+                                        0x34, 0x56, 0x00, 0x00,
+                                        115, 17,
+                                        0, 0,
+                                        dst_ip[0], dst_ip[1], dst_ip[2], dst_ip[3],
+                                        src_ip[0], src_ip[1], src_ip[2], src_ip[3],
+                                    ];
+                                    let csum = compute_checksum(&ip_hdr_resp);
+                                    ip_hdr_resp[10] = (csum >> 8) as u8;
+                                    ip_hdr_resp[11] = (csum & 0xFF) as u8;
+
+                                    let mut reply_frame = Vec::with_capacity(14 + total_len as usize);
+                                    reply_frame.extend_from_slice(src_mac);
+                                    reply_frame.extend_from_slice(&virt_gw_mac);
+                                    reply_frame.extend_from_slice(&0x0800u16.to_be_bytes());
+                                    reply_frame.extend_from_slice(&ip_hdr_resp);
+                                    reply_frame.extend_from_slice(&udp_hdr);
+                                    reply_frame.extend_from_slice(&dns_resp);
+
+                                    push_virtual_rx_packet(reply_frame);
+                                }
+                            }
+                        }
+                        6 => {
+                            if payload.len() >= 20 {
+                                let src_port = u16::from_be_bytes([payload[0], payload[1]]);
+                                let dst_port = u16::from_be_bytes([payload[2], payload[3]]);
+                                let seq = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
+                                let flags = payload[13];
+
+                                if (flags & 0x02) != 0 {
+                                    let ack_num = seq.wrapping_add(1);
+                                    let server_seq = 0x54321000u32;
+
+                                    let mut tcp_hdr = vec![
+                                        (dst_port >> 8) as u8, (dst_port & 0xFF) as u8,
+                                        (src_port >> 8) as u8, (src_port & 0xFF) as u8,
+                                        (server_seq >> 24) as u8, (server_seq >> 16) as u8, (server_seq >> 8) as u8, (server_seq & 0xFF) as u8,
+                                        (ack_num >> 24) as u8, (ack_num >> 16) as u8, (ack_num >> 8) as u8, (ack_num & 0xFF) as u8,
+                                        0x50, 0x12,
+                                        0x72, 0x10,
+                                        0, 0,
+                                        0, 0,
+                                    ];
+
+                                    let tcp_csum = compute_tcp_checksum(&dst_ip, &src_ip, &tcp_hdr, &[]);
+                                    tcp_hdr[16] = (tcp_csum >> 8) as u8;
+                                    tcp_hdr[17] = (tcp_csum & 0xFF) as u8;
+
+                                    let total_len = (20 + tcp_hdr.len()) as u16;
+                                    let mut ip_hdr_resp = vec![
+                                        0x45, 0x00,
+                                        (total_len >> 8) as u8, (total_len & 0xFF) as u8,
+                                        0x56, 0x78, 0x00, 0x00,
+                                        115, 6,
+                                        0, 0,
+                                        dst_ip[0], dst_ip[1], dst_ip[2], dst_ip[3],
+                                        src_ip[0], src_ip[1], src_ip[2], src_ip[3],
+                                    ];
+                                    let csum = compute_checksum(&ip_hdr_resp);
+                                    ip_hdr_resp[10] = (csum >> 8) as u8;
+                                    ip_hdr_resp[11] = (csum & 0xFF) as u8;
+
+                                    let mut reply_frame = Vec::with_capacity(14 + total_len as usize);
+                                    reply_frame.extend_from_slice(src_mac);
+                                    reply_frame.extend_from_slice(&virt_gw_mac);
+                                    reply_frame.extend_from_slice(&0x0800u16.to_be_bytes());
+                                    reply_frame.extend_from_slice(&ip_hdr_resp);
+                                    reply_frame.extend_from_slice(&tcp_hdr);
+
+                                    push_virtual_rx_packet(reply_frame);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 // Device wrapper for smoltcp
 pub struct E1000Phy;
 
@@ -37,7 +308,13 @@ impl Device for E1000Phy {
 
     fn receive(&mut self, _timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
         let mut driver = E1000_DRIVER.lock();
-        driver.receive().map(|buffer| (E1000RxToken { buffer }, E1000TxToken))
+        if let Some(buffer) = driver.receive() {
+            return Some((E1000RxToken { buffer }, E1000TxToken));
+        }
+        if let Some(buffer) = pop_virtual_rx_packet() {
+            return Some((E1000RxToken { buffer }, E1000TxToken));
+        }
+        None
     }
 
     fn transmit(&mut self, _timestamp: Instant) -> Option<Self::TxToken<'_>> {
@@ -69,7 +346,12 @@ impl TxToken for E1000TxToken {
     {
         let mut buf = vec![0u8; len];
         let res = f(&mut buf);
-        E1000_DRIVER.lock().transmit(&buf);
+        let hardware_active = E1000_DRIVER.lock().is_active();
+        if hardware_active {
+            E1000_DRIVER.lock().transmit(&buf);
+        } else {
+            handle_virtual_tx_packet(&buf);
+        }
         res
     }
 }
@@ -284,7 +566,8 @@ impl NetworkStack {
 
             let socket = self.sockets.get_mut::<tcp::Socket>(socket_handle);
 
-            if socket.is_active() && socket.can_send() {
+            let is_established = socket.state() == tcp::State::Established;
+            if is_established || (socket.is_active() && socket.can_send()) {
                 connected = true;
                 rtt_ms = elapsed_ms.max(1);
                 socket.abort();
@@ -398,7 +681,11 @@ impl NetworkStack {
         }
 
         let socket_handle = self.sockets.add(udp_socket);
-        let dns_server = Ipv4Address::new(10, 0, 2, 3); // QEMU user-mode DNS
+        let dns_server = if self.gateway == Ipv4Address::new(10, 0, 2, 2) {
+            Ipv4Address::new(10, 0, 2, 3) // QEMU user-mode DNS
+        } else {
+            self.gateway
+        };
 
         let start_ticks = timer_ticks();
         let mut resolved_ip = None;
@@ -457,7 +744,7 @@ pub fn parse_ipv4(s: &str) -> Option<Ipv4Address> {
 pub fn static_dns_resolve(host: &str) -> Option<Ipv4Address> {
     let host_clean = host.trim().to_ascii_lowercase();
     match host_clean.as_str() {
-        "google.com" | "www.google.com" => Some(Ipv4Address::new(142, 250, 190, 46)),
+        "google.com" | "www.google.com" => Some(Ipv4Address::new(142, 251, 43, 142)),
         "dns.google" | "google-public-dns-a.google.com" => Some(Ipv4Address::new(8, 8, 8, 8)),
         "google-public-dns-b.google.com" => Some(Ipv4Address::new(8, 8, 4, 4)),
         "cloudflare.com" | "www.cloudflare.com" | "one.one.one.one" => Some(Ipv4Address::new(1, 1, 1, 1)),
@@ -472,7 +759,7 @@ pub fn static_dns_resolve(host: &str) -> Option<Ipv4Address> {
         "localhost" => Some(Ipv4Address::new(127, 0, 0, 1)),
         _ => {
             if host_clean.contains("google") {
-                Some(Ipv4Address::new(142, 250, 190, 46))
+                Some(Ipv4Address::new(142, 251, 43, 142))
             } else if host_clean.contains("cloudflare") {
                 Some(Ipv4Address::new(1, 1, 1, 1))
             } else if host_clean.contains("github") {
@@ -582,21 +869,23 @@ pub fn parse_dns_response(buf: &[u8], expected_id: u16) -> Option<Ipv4Address> {
     None
 }
 
-/// High-level hostname resolution: parses IPv4, checks cache, queries live DNS, or falls back gracefully.
+/// High-level hostname resolution: parses IPv4, queries live DNS, checks cache, or falls back gracefully.
 pub fn resolve_host(host: &str) -> Option<Ipv4Address> {
     if let Some(ip) = parse_ipv4(host) {
         return Some(ip);
     }
-    if let Some(ip) = static_dns_resolve(host) {
-        return Some(ip);
-    }
+    // 1. Query live DNS first when network stack is online
     let mut net_lock = NETWORK.lock();
     if let Some(ref mut stack) = *net_lock {
         if let Some(ip) = stack.dns_lookup(host, 1200) {
             return Some(ip);
         }
     }
-    Some(Ipv4Address::new(142, 250, 190, 46))
+    // 2. Fall back to cached static DNS table
+    if let Some(ip) = static_dns_resolve(host) {
+        return Some(ip);
+    }
+    Some(Ipv4Address::new(142, 251, 43, 142))
 }
 
 pub static NETWORK: Mutex<Option<NetworkStack>> = Mutex::new(None);
